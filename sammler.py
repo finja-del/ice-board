@@ -1,13 +1,14 @@
 """Sammelt Plan- und Livedaten aller ICE an den Bahnhöfen aus bahnhoefe.csv.
 
-Quelle: Timetables-API der Deutschen Bahn (DB API Marketplace).
+Quelle: OpenBoards-API der Deutschen Bahn (DB API Marketplace).
 Zugangsdaten kommen aus den Umgebungsvariablen DB_CLIENT_ID und DB_API_KEY.
 
-    python sammler.py [Datenordner]
+    python sammler.py [Datenordner] [--tage-zurueck N]
 
 Ergebnis pro Betriebstag: fahrten/JJJJ-MM-TT.csv und halte/JJJJ-MM-TT.csv
 """
 
+import argparse
 import csv
 import json
 import os
@@ -15,22 +16,25 @@ import sys
 import time
 import urllib.error
 import urllib.request
-import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-API = "https://apis.deutschebahn.com/db-api-marketplace/apis/timetables/v1"
-PAUSE = 1.2  # Sekunden je Anfrage, hält das Limit von 60 pro Minute ein
-MAX_PLAN_ANFRAGEN = 150  # je Lauf; der erste Aufbau verteilt sich so auf mehrere Läufe
-STUNDEN_ZURUECK = 6  # holt Planstunden nach, falls Läufe ausgefallen sind
-STUNDEN_VORAUS = 24
+API = "https://apis.deutschebahn.com/db-api-marketplace/apis/open-boards/v1"
+BERLIN = ZoneInfo("Europe/Berlin")
+PAUSE = 0.15  # Sekunden je Anfrage; erlaubt sind 10 Anfragen pro Sekunde
+FENSTER = timedelta(hours=4)  # die API erlaubt höchstens 8 Stunden
+KLEINSTES_FENSTER = timedelta(minutes=30)
+LIVE_ZURUECK, LIVE_VORAUS = timedelta(hours=2), timedelta(hours=4)
+PLAN_VORAUS = timedelta(hours=25)
+MAX_ZURUECK = timedelta(days=6, hours=12)  # ab 7 Tagen lehnt die API ab
 
 FAHRT_FELDER = ["fahrt_id", "datum", "zug", "start", "ziel", "laufweg"]
 HALT_FELDER = [
     "halt_id", "fahrt_id", "bahnhof", "eva",
-    "plan_an", "plan_ab", "ist_an", "ist_ab",
-    "max_verspaetung_an", "ausfall_an", "ausfall_ab", "gruende", "letzte_aenderung",
+    "plan_an", "prognose_an", "ist_an", "max_verspaetung_an", "ausfall_an",
+    "plan_ab", "prognose_ab", "ist_ab", "ausfall_ab",
+    "zusatzhalt", "gruende", "stoerungen", "erst_gesehen", "letzte_aenderung",
 ]
 
 
@@ -39,97 +43,140 @@ class ZugangFehler(Exception):
 
 
 def zeit(wert):
-    """'2612261430' -> datetime"""
-    return datetime.strptime(wert, "%y%m%d%H%M") if wert else None
+    return datetime.fromisoformat(wert)
 
 
-def iso(wert):
-    return zeit(wert).isoformat(timespec="minutes") if wert else ""
+def lokal(t):
+    return t.astimezone(BERLIN).strftime("%Y-%m-%dT%H:%M")
 
 
-def abrufen(pfad):
-    """XML-Wurzel, oder None, wenn die API für diese Stunde keine Daten hat."""
-    anfrage = urllib.request.Request(f"{API}/{pfad}", headers={
+def abrufen(tafel, eva, von, bis):
+    """Antwort der API für 'departures' oder 'arrivals', None bei 404."""
+    koerper = json.dumps({
+        "stopPlaceOrStation": {"evaNumbers": [eva]},
+        "timeWindow": {"timeStart": von.isoformat(timespec="seconds"),
+                       "timeEnd": bis.isoformat(timespec="seconds")},
+        "maxViaStops": 100,
+        "maxEntriesPerTransportType": 50,
+        "languages": ["deu"],
+    }).encode()
+    anfrage = urllib.request.Request(f"{API}/{tafel}", data=koerper, method="POST", headers={
         "DB-Client-Id": os.environ["DB_CLIENT_ID"],
         "DB-Api-Key": os.environ["DB_API_KEY"],
-        "Accept": "application/xml",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
     })
     for versuch in range(3):
         time.sleep(PAUSE)
         try:
             with urllib.request.urlopen(anfrage, timeout=30) as antwort:
-                return ET.fromstring(antwort.read())
+                return json.load(antwort)
         except urllib.error.HTTPError as fehler:
             if fehler.code in (401, 403):
-                raise ZugangFehler("Zugang abgelehnt: Client-ID, API-Key und Timetables-Abo prüfen.")
-            if fehler.code in (404, 410):
+                raise ZugangFehler("Zugang abgelehnt: Client-ID, API-Key und OpenBoards-Abo prüfen.")
+            if fehler.code == 404:
                 return None
+            if fehler.code < 500 and fehler.code != 429:
+                raise OSError(f"HTTP {fehler.code}: {fehler.read(300).decode(errors='replace')}")
             if versuch == 2:
                 raise
-            time.sleep(20 if fehler.code == 429 else 3)
+            time.sleep(15 if fehler.code == 429 else 3)
         except (urllib.error.URLError, TimeoutError):
             if versuch == 2:
                 raise
             time.sleep(3)
 
 
-def fahrt_id(halt_id):
-    """'-787-2612261221-11' -> '-787-2612261221' (die letzte Zahl ist die Haltnummer)"""
-    return halt_id.rsplit("-", 1)[0]
-
-
-def betriebstag(fid):
-    return datetime.strptime(fid.rsplit("-", 1)[1][:6], "%y%m%d").date().isoformat()
-
-
-def plan_lesen(wurzel, bahnhof, eva):
-    """Alle ICE-Halte einer Planstunde als (Fahrt, Halt)."""
-    for s in wurzel.findall("s"):
-        tl = s.find("tl")
-        if tl is None or tl.get("c") != "ICE":
+def tafel_holen(tafel, eva, von, bis, holen):
+    """Alle Antworten für den Zeitraum. Abgeschnittene Fenster werden halbiert."""
+    offen = []
+    while von < bis:
+        offen.append((von, min(von + FENSTER, bis)))
+        von += FENSTER
+    while offen:
+        a, b = offen.pop()
+        antwort = holen(tafel, eva, a, b)
+        if antwort is None:
             continue
-        an, ab = s.find("ar"), s.find("dp")
-        davor = an.get("ppth", "").split("|") if an is not None else []
-        danach = ab.get("ppth", "").split("|") if ab is not None else []
-        weg = [h for h in davor + [wurzel.get("station") or bahnhof] + danach if h]
-        fid = fahrt_id(s.get("id"))
+        gekuerzt = antwort.get("meta", {}).get("truncatedTransportTypes", [])
+        if "HIGH_SPEED_TRAIN" in gekuerzt and b - a > KLEINSTES_FENSTER:
+            mitte = a + (b - a) / 2
+            offen += [(a, mitte), (mitte, b)]
+            continue
+        yield antwort
+
+
+def meldungen(antwort):
+    """messageID -> (Spalte, Wert) für Verspätungsgründe und Störungen."""
+    m = antwort.get("messages", {})
+    gruende = {c["messageID"]: ("gruende", c["code"]) for c in m.get("risCauseCodes", [])}
+    texte = {c["code"]: c["descriptions"][0]["text"]
+             for c in m.get("risCauseCodes", []) if c.get("descriptions")}
+    stoerungen = {d["messageID"]: ("stoerungen", d["cause"])
+                  for d in m.get("disruptions", []) if d.get("cause") and "messageID" in d}
+    return gruende | stoerungen, texte
+
+
+def eintraege(antwort, tafel):
+    """ICE-Halte einer Antwort als (Fahrt, Halt-Teil). Teil = nur Ankunft oder nur Abfahrt."""
+    namen = {s["evaNumber"]: s["localizedNames"][0]["name"]
+             for s in antwort.get("stopPlaces", []) if s.get("localizedNames")}
+    verweise, _ = meldungen(antwort)
+    seite = "an" if tafel == "arrivals" else "ab"
+    for e in antwort.get(tafel, []):
+        zug, info = e["transport"], e["journeyInfo"]
+        if zug.get("category") != "ICE":
+            continue
+        if (zug.get("replacementTransport") or {}).get("realType") == "BUS":
+            continue
+        start = zeit(info["scheduledStartTime"]).astimezone(BERLIN)
+        # Die Zugnummer kann unterwegs wechseln; die am Start bleibt gleich.
+        nummer = info.get("transportAtStart", {}).get("journeyNumber", zug["journeyNumber"])
+        fid = f"{nummer}-{start:%y%m%d%H%M}"
+        via = [v["evaNumber"] for v in zug.get("via", []) if not v.get("additional")]
+        hier = e["evaNumber"]
+        if tafel == "arrivals":  # nennt den nächstgelegenen Halt zuerst
+            weg = [info["origin"]["evaNumber"], *reversed(via), hier]
+        else:
+            weg = [hier, *via, info["destination"]["evaNumber"]]
+        weg = [namen.get(h, h) for i, h in enumerate(weg) if i == 0 or h != weg[i - 1]]
         fahrt = {
-            "fahrt_id": fid, "datum": betriebstag(fid), "zug": f"ICE {tl.get('n')}",
-            "start": weg[0], "ziel": weg[-1], "laufweg": "|".join(weg),
+            "fahrt_id": fid, "datum": start.date().isoformat(), "zug": f"ICE {zug['journeyNumber']}",
+            "start": namen.get(info["origin"]["evaNumber"], info["origin"]["evaNumber"]),
+            "ziel": namen.get(info["destination"]["evaNumber"], info["destination"]["evaNumber"]),
+            "laufweg": "|".join(weg),
         }
-        halt = dict.fromkeys(HALT_FELDER, "")
-        halt.update({
-            "halt_id": s.get("id"), "fahrt_id": fid, "bahnhof": bahnhof, "eva": eva,
-            "plan_an": iso(an.get("pt")) if an is not None else "",
-            "plan_ab": iso(ab.get("pt")) if ab is not None else "",
-        })
-        yield fahrt, halt
+        plan, aktuell, art = zeit(e["timeSchedule"]), zeit(e["time"]), e["timeType"]
+        teil = {
+            "halt_id": f"{fid}-{hier}", "fahrt_id": fid, "eva": hier,
+            "bahnhof": namen.get(hier, hier), f"plan_{seite}": lokal(plan),
+            f"ausfall_{seite}": "1" if e.get("cancelled") else "",
+        }
+        # SCHEDULE heißt: keine Livemeldung. Dann bleibt es leer, statt "pünktlich" zu behaupten.
+        if art in ("PREVIEW", "REAL") and not e.get("cancelled"):
+            teil["ist_" + seite if art == "REAL" else "prognose_" + seite] = lokal(aktuell)
+            if seite == "an":
+                teil["max_verspaetung_an"] = int((aktuell - plan).total_seconds() // 60)
+        if e.get("additional"):
+            teil["zusatzhalt"] = "1"
+        for ref in e.get("messages", []):
+            if ref in verweise:
+                spalte, wert = verweise[ref]
+                teil.setdefault(spalte, set()).add(wert)
+        yield fahrt, teil
 
 
-def aenderung_anwenden(halt, s, jetzt):
-    """Überträgt Livedaten auf einen Halt.
-
-    Ohne Meldung bleibt ist_an/ist_ab leer. Leer heißt unbekannt, nicht pünktlich.
-    """
-    vorher = dict(halt)
-    for tag, seite in (("ar", "an"), ("dp", "ab")):
-        e = s.find(tag)
-        if e is None:
-            continue
-        if e.get("ct"):
-            halt[f"ist_{seite}"] = iso(e.get("ct"))
-        if e.get("cs"):
-            halt[f"ausfall_{seite}"] = "1" if e.get("cs") == "c" else ""
-    if halt["plan_an"] and halt["ist_an"]:
-        delta = datetime.fromisoformat(halt["ist_an"]) - datetime.fromisoformat(halt["plan_an"])
-        minuten = int(delta.total_seconds() // 60)
-        bisher = halt["max_verspaetung_an"]
-        halt["max_verspaetung_an"] = str(minuten if bisher == "" else max(int(bisher), minuten))
-    codes = set(filter(None, halt["gruende"].split("|")))
-    codes |= {m.get("c") for m in s.iter("m") if m.get("t") == "d" and m.get("c")}
-    halt["gruende"] = "|".join(sorted(codes))
-    if halt != vorher:
-        halt["letzte_aenderung"] = jetzt.isoformat(timespec="minutes")
+def laufweg_verbinden(alt, neu):
+    """Setzt Wege zusammen, die sich überlappen: A|B + B|C -> A|B|C."""
+    a, b = alt.split("|"), neu.split("|")
+    if set(b) <= set(a):
+        return alt
+    if set(a) <= set(b):
+        return neu
+    for vorn, hinten in ((a, b), (b, a)):
+        if hinten[0] in vorn:
+            return "|".join(vorn[:vorn.index(hinten[0])] + hinten)
+    return alt
 
 
 class Speicher:
@@ -153,13 +200,25 @@ class Speicher:
                 self.tage[tag][art] = zeilen
         return self.tage[tag]
 
-    def plan_eintragen(self, fahrt, halt):
+    def eintragen(self, fahrt, teil, jetzt):
         tag = self.tag(fahrt["datum"])
-        tag["fahrten"].setdefault(fahrt["fahrt_id"], fahrt)
-        tag["halte"].setdefault(halt["halt_id"], halt)
+        alt = tag["fahrten"].setdefault(fahrt["fahrt_id"], fahrt)
+        alt["laufweg"] = laufweg_verbinden(alt["laufweg"], fahrt["laufweg"])
 
-    def halt(self, halt_id):
-        return self.tag(betriebstag(fahrt_id(halt_id)))["halte"].get(halt_id)
+        halt = tag["halte"].get(teil["halt_id"])
+        if halt is None:
+            halt = tag["halte"][teil["halt_id"]] = dict.fromkeys(HALT_FELDER, "")
+            halt["erst_gesehen"] = lokal(jetzt)
+        vorher = dict(halt)
+        for feld, wert in teil.items():
+            if isinstance(wert, set):
+                halt[feld] = "|".join(sorted(wert | set(filter(None, halt[feld].split("|")))))
+            elif feld == "max_verspaetung_an":  # die höchste je gesehene Prognose bleibt stehen
+                halt[feld] = str(wert if halt[feld] == "" else max(int(halt[feld]), wert))
+            else:
+                halt[feld] = wert
+        if halt != vorher:
+            halt["letzte_aenderung"] = lokal(jetzt)
 
     def schreiben(self):
         for tag, inhalt in self.tage.items():
@@ -176,77 +235,74 @@ class Speicher:
                 neu.replace(pfad)
 
 
-def lauf(ordner, bahnhoefe, jetzt, holen=abrufen):
+def zeitraeume(status, jetzt, tage_zurueck):
+    """Was dieser Lauf abfragt: immer live, stündlich den Plan, täglich die Nachlese."""
+    liste = [(jetzt - LIVE_ZURUECK, jetzt + LIVE_VORAUS)]
+    if "plan" not in status or jetzt - zeit(status["plan"]) >= timedelta(minutes=55):
+        liste.append((jetzt + LIVE_VORAUS, jetzt + PLAN_VORAUS))
+        status["plan"] = jetzt.isoformat()
+    heute = jetzt.date().isoformat()
+    luecke = "live" in status and jetzt - zeit(status["live"]) > LIVE_ZURUECK
+    if tage_zurueck or luecke or status.get("nachlese") != heute:
+        beginn = (jetzt - timedelta(days=max(tage_zurueck, 1))).replace(hour=0, minute=0)
+        if luecke:
+            beginn = min(beginn, zeit(status["live"]) - LIVE_ZURUECK)
+        liste.append((max(beginn, jetzt - MAX_ZURUECK), jetzt - LIVE_ZURUECK))
+        status["nachlese"] = heute
+    return liste
+
+
+def lauf(ordner, bahnhoefe, jetzt, holen=abrufen, tage_zurueck=0):
     """Ein Sammeldurchgang. Gibt eine Zusammenfassung zurück."""
-    speicher = Speicher(ordner)
-    status_pfad = Path(ordner) / "status.json"
-    geholt = set(json.loads(status_pfad.read_text())["plan"]) if status_pfad.exists() else set()
-    fehler, anfragen, ohne_plan = [], 0, set()
+    ordner = Path(ordner)
+    ordner.mkdir(parents=True, exist_ok=True)
+    speicher, status_pfad, gruende_pfad = Speicher(ordner), ordner / "status.json", ordner / "gruende.json"
+    status = json.loads(status_pfad.read_text()) if status_pfad.exists() else {}
+    gruende = json.loads(gruende_pfad.read_text(encoding="utf-8")) if gruende_pfad.exists() else {}
+    neuer_status = dict(status)
+    fehler, erreicht, gesehen = [], set(), set()
 
-    stunden = [jetzt + timedelta(hours=h) for h in range(-STUNDEN_ZURUECK, STUNDEN_VORAUS + 1)]
-    stunden.sort(key=lambda t: abs(t - jetzt))  # das Nächstliegende zuerst
-    for t in stunden:
+    for von, bis in zeitraeume(neuer_status, jetzt, tage_zurueck):
         for eva, name in bahnhoefe.items():
-            marke = f"{eva}/{t:%y%m%d/%H}"
-            if marke in geholt or (eva in ohne_plan and t > jetzt) or anfragen >= MAX_PLAN_ANFRAGEN:
-                continue
-            anfragen += 1
-            try:
-                wurzel = holen(f"plan/{marke}")
-            except (OSError, ET.ParseError) as f:
-                fehler.append(f"Plan {name} {t:%H} Uhr: {f}")
-                continue
-            if wurzel is None:
-                if t > jetzt:
-                    ohne_plan.add(eva)  # so weit im Voraus gibt es noch nichts
-                    continue
-            else:
-                for fahrt, halt in plan_lesen(wurzel, name, eva):
-                    speicher.plan_eintragen(fahrt, halt)
-            geholt.add(marke)
-
-    live = 0
-    for eva, name in bahnhoefe.items():
-        try:
-            wurzel = holen(f"fchg/{eva}")
-        except (OSError, ET.ParseError) as f:
-            fehler.append(f"Live {name}: {f}")
-            continue
-        if wurzel is None:
-            fehler.append(f"Live {name}: keine Daten")
-            continue
-        live += 1
-        for s in wurzel.findall("s"):
-            halt = speicher.halt(s.get("id"))
-            if halt:
-                aenderung_anwenden(halt, s, jetzt)
+            for tafel in ("arrivals", "departures"):
+                try:
+                    for antwort in tafel_holen(tafel, eva, von, bis, holen):
+                        erreicht.add(eva)
+                        gruende |= meldungen(antwort)[1]
+                        for fahrt, teil in eintraege(antwort, tafel):
+                            speicher.eintragen(fahrt, teil, jetzt)
+                            gesehen.add(teil["halt_id"])
+                except (OSError, ValueError, KeyError) as f:
+                    fehler.append(f"{name} ({eva}) {tafel}: {type(f).__name__} {f}")
 
     speicher.schreiben()
-    grenze = f"{jetzt - timedelta(days=2):%y%m%d}"
-    geholt = sorted(m for m in geholt if m.split("/")[1] >= grenze)
-    Path(ordner).mkdir(parents=True, exist_ok=True)
-    status_pfad.write_text(json.dumps({"letzter_lauf": jetzt.isoformat(timespec="minutes"),
-                                       "plan": geholt}, indent=0))
-    return {"plan_anfragen": anfragen, "live_bahnhoefe": live, "fehler": fehler,
-            "halte": sum(len(t["halte"]) for t in speicher.tage.values())}
+    gruende_pfad.write_text(json.dumps(gruende, ensure_ascii=False, indent=0, sort_keys=True), encoding="utf-8")
+    if erreicht:  # nach einem Totalausfall holt der nächste Lauf alles nach
+        neuer_status["live"] = jetzt.isoformat()
+        status_pfad.write_text(json.dumps(neuer_status, indent=0))
+    return {"halte": len(gesehen), "erreicht": erreicht, "fehler": fehler}
 
 
 def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("ordner", nargs="?", default="daten")
+    p.add_argument("--tage-zurueck", type=int, default=0, choices=range(7))
+    args = p.parse_args()
     if not os.environ.get("DB_CLIENT_ID") or not os.environ.get("DB_API_KEY"):
         sys.exit("DB_CLIENT_ID und DB_API_KEY müssen gesetzt sein.")
     with (Path(__file__).parent / "bahnhoefe.csv").open(encoding="utf-8") as f:
         bahnhoefe = {z["eva"]: z["name"] for z in csv.DictReader(f)}
-    jetzt = datetime.now(ZoneInfo("Europe/Berlin")).replace(tzinfo=None)
+    jetzt = datetime.now(BERLIN).replace(second=0, microsecond=0)
     try:
-        ergebnis = lauf(sys.argv[1] if len(sys.argv) > 1 else "daten", bahnhoefe, jetzt)
+        ergebnis = lauf(args.ordner, bahnhoefe, jetzt, tage_zurueck=args.tage_zurueck)
     except ZugangFehler as f:
         sys.exit(str(f))
     for f in ergebnis["fehler"]:
         print("FEHLER", f)
-    print(f"{ergebnis['halte']} Halte gespeichert, {ergebnis['plan_anfragen']} Plananfragen, "
-          f"Livedaten von {ergebnis['live_bahnhoefe']}/{len(bahnhoefe)} Bahnhöfen")
-    if ergebnis["live_bahnhoefe"] == 0:
-        sys.exit("Keine Livedaten erhalten.")
+    print(f"{ergebnis['halte']} ICE-Halte aktualisiert, "
+          f"{len(ergebnis['erreicht'])}/{len(bahnhoefe)} Bahnhöfe erreicht")
+    if not ergebnis["erreicht"]:
+        sys.exit("Keine Daten erhalten.")
 
 
 if __name__ == "__main__":
