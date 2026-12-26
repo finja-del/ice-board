@@ -1,0 +1,55 @@
+name: Sammeln
+on:
+  schedule:
+    - cron: "4,19,34,49 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: sammeln
+jobs:
+  sammeln:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    steps:
+      - name: Zugangsdaten vorhanden?
+        id: zugang
+        env:
+          DB_CLIENT_ID: ${{ secrets.DB_CLIENT_ID }}
+          DB_API_KEY: ${{ secrets.DB_API_KEY }}
+        run: |
+          if [ -n "$DB_CLIENT_ID" ] && [ -n "$DB_API_KEY" ]; then
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::DB_CLIENT_ID oder DB_API_KEY fehlt, es wird nichts gesammelt."
+          fi
+      - uses: actions/checkout@v4
+        if: steps.zugang.outputs.ok
+      - name: Bisherige Daten holen
+        if: steps.zugang.outputs.ok
+        run: |
+          set -e
+          git config user.name "sammler"
+          git config user.email "sammler@users.noreply.github.com"
+          # Schlägt die Abfrage fehl, bricht der Lauf ab, statt leer neu anzufangen.
+          vorhanden=$(git ls-remote --heads origin daten)
+          if [ -n "$vorhanden" ]; then
+            git fetch --depth 1 origin daten
+            git worktree add -B daten daten FETCH_HEAD
+          else
+            git worktree add --detach daten
+            cd daten && git checkout --orphan daten && git rm -rfq .
+          fi
+      - name: Sammeln
+        if: steps.zugang.outputs.ok
+        env:
+          DB_CLIENT_ID: ${{ secrets.DB_CLIENT_ID }}
+          DB_API_KEY: ${{ secrets.DB_API_KEY }}
+        run: python3 sammler.py daten
+      - name: Speichern
+        if: steps.zugang.outputs.ok
+        run: |
+          cd daten
+          git add -A
+          git commit -qm "Daten $(date -u +%FT%H:%MZ)"
+          git push -q origin HEAD:daten
